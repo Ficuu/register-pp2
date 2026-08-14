@@ -1,0 +1,39 @@
+services:
+  web:
+    build: .
+    container_name: registro-pp2-web
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: mysql://${MYSQL_USER:-registro}:${MYSQL_PASSWORD:-registro}@mysql:3306/${MYSQL_DATABASE:-registro_pp2}
+      REGISTRO_TOKEN_TTL_HORAS: ${REGISTRO_TOKEN_TTL_HORAS:-24}
+      REGISTRO_LIMITE_POR_MINUTO: ${REGISTRO_LIMITE_POR_MINUTO:-60}
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - /app/.next
+
+  mysql:
+    image: mysql:8.0
+    container_name: registro-pp2-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-registro_pp2}
+      MYSQL_USER: ${MYSQL_USER:-registro}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-registro}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-rootpassword}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mysql-data:

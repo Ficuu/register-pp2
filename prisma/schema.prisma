@@ -1,0 +1,165 @@
+// Registro central de PP2 — padrón de usuarios común a todos los proyectos de
+// Prácticas Profesionalizantes 2 (ISFT N°177).
+//
+// Cada proyecto de la materia se da de alta como una "aplicación" con su API
+// key y le pega a /api/registro/* para registrar usuarios y validar
+// credenciales, en vez de tener cada uno su propia tabla de usuarios con
+// contraseñas.
+//
+// La identidad es el email: un usuario es uno solo en todo PP2 (reg_usuarios)
+// y se vincula a cada proyecto donde se registra (reg_registros). Las
+// contraseñas viven únicamente acá.
+//
+// Las tablas conservan el prefijo `reg_` para que se puedan convivir con las
+// de otro sistema si algún día este servicio comparte base con un proyecto.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum EstadoRegistro {
+  ACTIVO
+  SUSPENDIDO
+  BAJA
+}
+
+// Acciones auditadas en reg_eventos. Sirven para depurar integraciones ajenas
+// ("mi proyecto no puede registrar usuarios") y para detectar fuerza bruta.
+enum AccionRegistro {
+  ALTA_USUARIO
+  ALTA_VINCULADA
+  LOGIN_OK
+  LOGIN_FALLIDO
+  LOGOUT
+  CONSULTA
+  ACTUALIZACION
+  API_KEY_INVALIDA
+  LIMITE_EXCEDIDO
+}
+
+// Un proyecto de PP2 = una aplicación cliente.
+// La API key se muestra una sola vez al crearla (script scripts/registro-alta-app.ts):
+// en la base queda `api_key_prefix` (para poder buscar la fila sin recorrer todo)
+// y `api_key_hash` (bcrypt de la key completa), nunca la key en claro.
+model Aplicacion {
+  id             Int      @id @default(autoincrement())
+  nombre         String   @db.VarChar(120)
+  slug           String   @unique @db.VarChar(60)
+  api_key_prefix String   @unique @db.VarChar(16)
+  api_key_hash   String   @db.VarChar(255)
+  responsable    String?  @db.VarChar(120)
+  email_contacto String?  @db.VarChar(150)
+  activo         Boolean  @default(true)
+  created_at     DateTime @default(now())
+  updated_at     DateTime @updatedAt
+
+  registros RegistroApp[]
+  tokens    TokenRegistro[]
+  eventos   EventoRegistro[]
+
+  @@map("reg_aplicaciones")
+}
+
+// Identidad única en todo PP2. `uid` es el identificador público que se expone
+// por la API: los proyectos guardan ese string, no el `id` interno.
+model UsuarioRegistro {
+  id               Int      @id @default(autoincrement())
+  uid              String   @unique @db.VarChar(36)
+  email            String   @unique @db.VarChar(150)
+  nombre           String   @db.VarChar(100)
+  apellido         String   @db.VarChar(100)
+  password_hash    String   @db.VarChar(255)
+  telefono         String?  @db.VarChar(30)
+  documento        String?  @unique @db.VarChar(20)
+  email_verificado Boolean  @default(false)
+  activo           Boolean  @default(true)
+  created_at       DateTime @default(now())
+  updated_at       DateTime @updatedAt
+
+  registros RegistroApp[]
+  tokens    TokenRegistro[]
+  eventos   EventoRegistro[]
+
+  @@map("reg_usuarios")
+}
+
+// Alta de un usuario en un proyecto concreto (N:M entre reg_usuarios y
+// reg_aplicaciones). Un usuario ya existente que se registra en otro proyecto
+// no duplica su identidad: suma una fila acá.
+//
+// `id_externo` guarda el id que ese usuario tiene en la base del proyecto
+// (opcional, lo manda el proyecto si lo necesita para mapear) y `rol_externo`
+// el rol propio de ese proyecto (CONDUCTOR, ADMIN, VENDEDOR, lo que sea):
+// el registro central no conoce ni valida los roles de cada proyecto.
+model RegistroApp {
+  id            Int            @id @default(autoincrement())
+  usuario_id    Int
+  aplicacion_id Int
+  id_externo    String?        @db.VarChar(64)
+  rol_externo   String?        @db.VarChar(50)
+  datos_extra   Json?
+  estado        EstadoRegistro @default(ACTIVO)
+  created_at    DateTime       @default(now())
+  updated_at    DateTime       @updatedAt
+
+  usuario    UsuarioRegistro @relation(fields: [usuario_id], references: [id], onDelete: Cascade)
+  aplicacion Aplicacion      @relation(fields: [aplicacion_id], references: [id], onDelete: Cascade)
+
+  @@unique([usuario_id, aplicacion_id])
+  @@unique([aplicacion_id, id_externo])
+  @@index([aplicacion_id])
+  @@map("reg_registros")
+}
+
+// Sesión emitida por POST /api/registro/login. El token viaja una sola vez en
+// la respuesta; acá queda su SHA-256 (64 hex), así una filtración de la base
+// no permite hacerse pasar por nadie. Es un token opaco a propósito: los
+// proyectos no tienen que saber firmar/validar JWT, solo preguntar por él.
+model TokenRegistro {
+  id            Int       @id @default(autoincrement())
+  token_hash    String    @unique @db.Char(64)
+  usuario_id    Int
+  aplicacion_id Int
+  expira_en     DateTime
+  revocado_en   DateTime?
+  ip            String?   @db.VarChar(45)
+  user_agent    String?   @db.VarChar(255)
+  created_at    DateTime  @default(now())
+
+  usuario    UsuarioRegistro @relation(fields: [usuario_id], references: [id], onDelete: Cascade)
+  aplicacion Aplicacion      @relation(fields: [aplicacion_id], references: [id], onDelete: Cascade)
+
+  @@index([usuario_id])
+  @@index([aplicacion_id])
+  @@index([expira_en])
+  @@map("reg_tokens")
+}
+
+// Auditoría de todo lo que entra por la API. `email` se guarda aparte de
+// `usuario_id` porque en un LOGIN_FALLIDO o una API key inválida puede no
+// haber usuario al que apuntar.
+model EventoRegistro {
+  id            Int            @id @default(autoincrement())
+  aplicacion_id Int?
+  usuario_id    Int?
+  accion        AccionRegistro
+  email         String?        @db.VarChar(150)
+  exito         Boolean        @default(true)
+  ip            String?        @db.VarChar(45)
+  user_agent    String?        @db.VarChar(255)
+  detalle       String?        @db.VarChar(255)
+  created_at    DateTime       @default(now())
+
+  aplicacion Aplicacion?      @relation(fields: [aplicacion_id], references: [id], onDelete: SetNull)
+  usuario    UsuarioRegistro? @relation(fields: [usuario_id], references: [id], onDelete: SetNull)
+
+  @@index([aplicacion_id])
+  @@index([usuario_id])
+  @@index([created_at])
+  @@map("reg_eventos")
+}
